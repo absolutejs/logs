@@ -10,7 +10,7 @@
  *
  *   - **`@absolutejs/secrets`** — pass `redact: broker.redact` and
  *     every serialized event flows through the redactor before
- *     hitting a sink. Secrets in logs never reach disk.
+ *     hitting a sink. Only values matched by the configured redactor are scrubbed.
  *   - **`@absolutejs/telemetry`** — pass `readTraceId:
  *     readActiveTraceId` and every event carries the active OTel
  *     trace id, correlating logs to spans.
@@ -28,7 +28,8 @@ import { dirname } from 'node:path';
 // Types
 // =============================================================================
 
-export const LOG_LEVELS = ['trace', 'debug', 'info', 'warn', 'error', 'fatal'] as const;
+import { LOG_LEVELS, validLevel, record, validate } from './rules';
+export { LOG_LEVELS };
 export type LogLevel = (typeof LOG_LEVELS)[number];
 
 const LEVEL_RANK: Record<LogLevel, number> = {
@@ -65,19 +66,26 @@ export type LogSink = {
 	close?: () => Promise<void> | void;
 };
 
-export type LoggerMetrics = {
+export type LoggerMetrics = LogFailures & {
+	pending: number;
 	/** Total `logger.<level>()` calls that passed the level filter. */
 	logged: Record<LogLevel, number>;
 	/** Successful sink writes (one per sink per event). */
 	writes: number;
-	/** Sink write errors (`onError` fired). */
-	writeErrors: number;
+
 	/** Per-sink error counts (keyed by `sink.name` or `'sink-<index>'`). */
 	sinkErrors: Record<string, number>;
 };
 
 export type LoggerOptions = {
 	sinks: LogSink[];
+	maxPending?: number;
+	drainMode?: 'strict' | 'best-effort';
+	onDrop?: (info: {
+		reason: 'overflow';
+		pending: number;
+		dropped: number;
+	}) => void;
 	/** Default `'info'`. Events below this level are dropped before any sink runs. */
 	level?: LogLevel;
 	/** Static fields merged into every event. */
@@ -87,7 +95,7 @@ export type LoggerOptions = {
 	 * sink writes. Pass `broker.redact` from `@absolutejs/secrets` to
 	 * strip known secrets out of any serialized field.
 	 */
-	redact?: (text: string) => string;
+	redact?: (text: string) => string | Promise<string>;
 	/**
 	 * Override for `@absolutejs/telemetry`'s `readActiveTraceId()`. Pass
 	 * `readActiveTraceId` to stamp the active OTel trace id onto every
@@ -96,7 +104,7 @@ export type LoggerOptions = {
 	readTraceId?: () => string | undefined | Promise<string | undefined>;
 	/** Override `Date.now()`. Useful for tests. */
 	clock?: () => number;
-	/** Per-sink error handler. Default `console.warn`. */
+	/** Receives a sanitized error and synthetic event. Default console.warn. */
 	onError?: (error: unknown, sinkName: string, event: LogEvent) => void;
 };
 
@@ -120,7 +128,7 @@ export type Logger = {
 	setLevel: (level: LogLevel) => void;
 	/** Drain pending writes by calling `sink.flush?()` on every sink. */
 	flush: () => Promise<void>;
-	/** Flush + close every sink. Subsequent log calls still build events but writes throw. */
+	/** Flush + close every sink. Subsequent log calls are ignored. */
 	close: () => Promise<void>;
 	/** Operator-shaped cumulative counters. */
 	metrics: () => LoggerMetrics;
@@ -130,99 +138,247 @@ export type Logger = {
 // createLogger
 // =============================================================================
 
-export const createLogger = (options: LoggerOptions): Logger => {
-	const clock = options.clock ?? Date.now;
-	const onError =
-		options.onError ??
-		((error, sink, event) => {
-			console.warn(`[logs] sink "${sink}" failed for ${event.level}:`, error);
-		});
-	const sinks = options.sinks.map((sink, index) => ({
-		...sink,
-		name: sink.name ?? `sink-${index}`
-	}));
-
-	const counters: LoggerMetrics = {
-		logged: { debug: 0, error: 0, fatal: 0, info: 0, trace: 0, warn: 0 },
-		sinkErrors: {},
+export type LogFailures = {
+	writeErrors: number;
+	preparationErrors: number;
+	dropped: number;
+	flushErrors: number;
+	closeErrors: number;
+};
+function emptyFailures(): LogFailures {
+	return {
 		writeErrors: 0,
-		writes: 0
+		preparationErrors: 0,
+		dropped: 0,
+		flushErrors: 0,
+		closeErrors: 0
 	};
-
+}
+export class LogDrainError extends Error {
+	readonly failures: Readonly<LogFailures>;
+	constructor(counts: LogFailures) {
+		super('Log delivery failed: ' + JSON.stringify(counts));
+		this.name = 'LogDrainError';
+		this.failures = Object.freeze({ ...counts });
+	}
+}
+function batch() {
+	return { tasks: new Set<Promise<void>>(), failures: emptyFailures() };
+}
+export const createLogger = (options: LoggerOptions): Logger => {
+	validate('createLogger', options);
+	if (!Array.isArray(options.sinks) || !options.sinks.length)
+		throw TypeError('Supply at least one log sink');
+	const sinks = Array.from(options.sinks, (s, i) => {
+		validate('sink', s);
+		return {
+			name: s.name ?? 'sink-' + i,
+			write: s.write.bind(s),
+			flush: s.flush?.bind(s),
+			close: s.close?.bind(s)
+		};
+	});
+	const {
+		clock = Date.now,
+		onError,
+		onDrop,
+		redact,
+		readTraceId,
+		maxPending = 1024,
+		drainMode = 'strict'
+	} = options;
 	let currentLevel = options.level ?? 'info';
-	let closed = false;
-
+	const counters: LoggerMetrics = {
+		...emptyFailures(),
+		logged: { debug: 0, error: 0, fatal: 0, info: 0, trace: 0, warn: 0 },
+		pending: 0,
+		writes: 0,
+		sinkErrors: Object.create(null)
+	};
+	let current = batch();
+	let closing: Promise<void> | undefined;
+	let barrier: Promise<void> | undefined;
+	const busy = new Set<string>();
+	function notify(kind: string, fn: () => unknown) {
+		if (busy.has(kind)) return;
+		busy.add(kind);
+		try {
+			const result = fn();
+			if (
+				result &&
+				typeof (result as PromiseLike<unknown>).then === 'function'
+			) {
+				const release = () => {
+					busy.delete(kind);
+				};
+				void Promise.resolve(result).then(release, release);
+				return;
+			}
+		} catch {
+			/* Observer errors cannot trigger another notification. */
+		}
+		busy.delete(kind);
+	}
+	function failure(
+		counts: LogFailures,
+		kind: keyof LogFailures,
+		name?: string
+	) {
+		counts[kind]++;
+		counters[kind]++;
+		if (name !== undefined)
+			counters.sinkErrors[name] = (counters.sinkErrors[name] ?? 0) + 1;
+		if (kind === 'dropped') {
+			if (onDrop)
+				notify(kind, () =>
+					onDrop({
+						reason: 'overflow',
+						pending: counters.pending,
+						dropped: counters.dropped
+					})
+				);
+			return;
+		}
+		const message = '[logs] ' + kind;
+		notify(kind, () =>
+			onError
+				? onError(new Error(message), name ?? 'logger', {
+						at: Date.now(),
+						level: 'error',
+						message
+					})
+				: console.warn(message)
+		);
+	}
 	const emit = (
 		level: LogLevel,
-		baseFields: Record<string, unknown>,
+		base: Record<string, unknown>,
 		message: string,
 		fields?: Record<string, unknown>
-	): void => {
-		if (closed) return;
-		if (LEVEL_RANK[level] < LEVEL_RANK[currentLevel]) return;
-		counters.logged[level] += 1;
-
-		const merged = { ...baseFields, ...(fields ?? {}) };
-		const event: LogEvent = {
-			at: clock(),
-			level,
-			message,
-			...(merged.tenant !== undefined && typeof merged.tenant === 'string'
-				? { tenant: merged.tenant }
-				: {})
-		};
-		// Strip `tenant` out of the fields blob if we promoted it to the
-		// top-level. Same convention as `traceId` below — operators expect
-		// these as first-class log columns, not buried in a nested object.
-		if (event.tenant !== undefined) {
-			const { tenant: _t, ...rest } = merged;
-			void _t;
-			if (Object.keys(rest).length > 0) event.fields = rest;
-		} else if (Object.keys(merged).length > 0) {
-			event.fields = merged;
+	) => {
+		if (closing || LEVEL_RANK[level] < LEVEL_RANK[currentLevel]) return;
+		counters.logged[level]++;
+		const { tasks, failures } = current;
+		if (counters.pending >= maxPending) {
+			failure(failures, 'dropped');
+			return;
 		}
-
-		// Fire-and-forget the actual write so log calls stay synchronous.
-		// Errors surface via onError + sinkErrors counters.
-		void writeEvent(event);
-	};
-
-	const writeEvent = async (event: LogEvent): Promise<void> => {
-		if (options.readTraceId !== undefined) {
+		counters.pending++;
+		// Reserve before calling user code so a reentrant drain sees this event.
+		const gate = barrier;
+		let done!: () => void;
+		const token = new Promise<void>((resolve) => {
+			done = resolve;
+		});
+		tasks.add(token);
+		async function deliver() {
 			try {
-				const traceId = await options.readTraceId();
-				if (traceId !== undefined) event.traceId = traceId;
-			} catch {
-				// readTraceId failure shouldn't break the log line — proceed
-				// without it.
-			}
-		}
-
-		const serialized = JSON.stringify(event);
-		const finalText =
-			options.redact !== undefined ? options.redact(serialized) : serialized;
-		const finalEvent: LogEvent =
-			finalText === serialized ? event : (JSON.parse(finalText) as LogEvent);
-
-		await Promise.all(
-			sinks.map(async (sink) => {
-				try {
-					await sink.write(finalEvent);
-					counters.writes += 1;
-				} catch (error) {
-					counters.writeErrors += 1;
-					counters.sinkErrors[sink.name] =
-						(counters.sinkErrors[sink.name] ?? 0) + 1;
+				const merged = { ...base, ...fields };
+				const event: LogEvent = { at: clock(), level, message };
+				if (typeof merged.tenant === 'string') {
+					event.tenant = merged.tenant;
+					delete merged.tenant;
+				}
+				if (Object.keys(merged).length) event.fields = merged;
+				// Snapshot before the first await. Never hand caller-owned objects to a sink.
+				let raw = JSON.stringify(event);
+				if (readTraceId) {
 					try {
-						onError(error, sink.name, finalEvent);
+						const result = readTraceId();
+						const id =
+							result === undefined || typeof result === 'string'
+								? result
+								: await result;
+						if (typeof id === 'string')
+							raw = JSON.stringify({ ...JSON.parse(raw), traceId: id });
 					} catch {
-						// onError is best-effort; never let it break the logger.
+						/* Trace correlation is optional. */
 					}
 				}
-			})
-		);
+				const transformed = redact ? redact(raw) : raw;
+				const output =
+					typeof transformed === 'string' ? transformed : await transformed;
+				if (typeof output !== 'string') throw TypeError();
+				const safe = JSON.parse(output);
+				if (
+					!record(safe) ||
+					safe.level !== level ||
+					safe.at !== event.at ||
+					!Number.isFinite(safe.at) ||
+					typeof safe.message !== 'string' ||
+					(safe.fields !== undefined && !record(safe.fields)) ||
+					[safe.traceId, safe.tenant].some(
+						(v) => v !== undefined && typeof v !== 'string'
+					)
+				)
+					throw TypeError();
+				if (gate) await gate;
+				const writes: Promise<void>[] = [];
+				for (const [index, sink] of sinks.entries()) {
+					const failed = () => failure(failures, 'writeErrors', sink.name);
+					try {
+						const outcome = sink.write(
+							index === 0 ? (safe as LogEvent) : JSON.parse(output)
+						);
+						if (outcome === undefined) counters.writes++;
+						else
+							writes.push(
+								Promise.resolve(outcome).then(() => {
+									counters.writes++;
+								}, failed)
+							);
+					} catch {
+						failed();
+					}
+				}
+				if (writes.length) await Promise.all(writes);
+			} catch {
+				failure(failures, 'preparationErrors');
+			} finally {
+				counters.pending--;
+				tasks.delete(token);
+				done();
+			}
+		}
+		void deliver();
 	};
-
+	function drain(close: boolean) {
+		if (closing) return closing;
+		const { tasks, failures } = current;
+		current = batch();
+		const prior = barrier;
+		const operation = Promise.resolve().then(async () => {
+			if (prior) await prior;
+			await Promise.all(tasks);
+			for (const phase of (close ? ['flush', 'close'] : ['flush']) as (
+				| 'flush'
+				| 'close'
+			)[]) {
+				await Promise.all(
+					sinks.map(async (s) => {
+						try {
+							await s[phase]?.();
+						} catch {
+							failure(
+								failures,
+								phase === 'flush' ? 'flushErrors' : 'closeErrors',
+								s.name
+							);
+						}
+					})
+				);
+			}
+			if (drainMode === 'strict' && Object.values(failures).some(Boolean))
+				throw new LogDrainError(failures);
+		});
+		const settled = operation.catch(() => {});
+		barrier = settled;
+		void settled.then(() => {
+			if (barrier === settled) barrier = undefined;
+		});
+		if (close) closing = operation;
+		return operation;
+	}
 	const buildLogger = (baseFields: Record<string, unknown>): Logger => {
 		const methods: Pick<Logger, LogLevel> = {
 			debug: (m, f) => emit('debug', baseFields, m, f),
@@ -234,45 +390,16 @@ export const createLogger = (options: LoggerOptions): Logger => {
 		};
 		return {
 			...methods,
-			child: (childFields) =>
-				buildLogger({ ...baseFields, ...childFields }),
-			close: async () => {
-				closed = true;
-				for (const sink of sinks) {
-					try {
-						if (sink.flush) await sink.flush();
-					} catch {
-						/* best-effort */
-					}
-					try {
-						if (sink.close) await sink.close();
-					} catch {
-						/* best-effort */
-					}
-				}
-			},
-			flush: async () => {
-				for (const sink of sinks) {
-					try {
-						if (sink.flush) await sink.flush();
-					} catch (error) {
-						counters.sinkErrors[sink.name] =
-							(counters.sinkErrors[sink.name] ?? 0) + 1;
-						onError(error, sink.name, {
-							at: clock(),
-							level: 'error',
-							message: '[logs] sink flush failed'
-						});
-					}
-				}
-			},
+			child: (childFields) => buildLogger({ ...baseFields, ...childFields }),
+			close: () => drain(true),
+			flush: () => drain(false),
 			metrics: () => ({
+				...counters,
 				logged: { ...counters.logged },
-				sinkErrors: { ...counters.sinkErrors },
-				writeErrors: counters.writeErrors,
-				writes: counters.writes
+				sinkErrors: { ...counters.sinkErrors }
 			}),
 			setLevel: (level) => {
+				if (!validLevel(level)) throw TypeError('Invalid log level');
 				currentLevel = level;
 			}
 		};
@@ -292,21 +419,24 @@ export type ConsoleJsonSinkOptions = {
 	write?: (chunk: string, stream: 'stdout' | 'stderr') => void;
 };
 
+function writeConsole(chunk: string, stream: 'stdout' | 'stderr') {
+	return new Promise<void>((resolve, reject) => {
+		process[stream].write(chunk, (error) =>
+			error ? reject(error) : resolve()
+		);
+	});
+}
 export const consoleJsonSink = (
 	options: ConsoleJsonSinkOptions = {}
 ): LogSink => {
+	validate('consoleJsonSink', options);
 	const threshold = LEVEL_RANK[options.errorThreshold ?? 'error'];
-	const write =
-		options.write ??
-		((chunk, stream) => {
-			if (stream === 'stderr') process.stderr.write(chunk);
-			else process.stdout.write(chunk);
-		});
+	const write = options.write ?? writeConsole;
 	return {
 		name: 'console-json',
-		write: (event) => {
+		write: async (event) => {
 			const stream = LEVEL_RANK[event.level] >= threshold ? 'stderr' : 'stdout';
-			write(`${JSON.stringify(event)}\n`, stream);
+			await write(`${JSON.stringify(event)}\n`, stream);
 		}
 	};
 };
@@ -334,16 +464,12 @@ const formatTime = (ms: number): string => new Date(ms).toISOString();
 export const consolePrettySink = (
 	options: ConsolePrettySinkOptions = {}
 ): LogSink => {
+	validate('consolePrettySink', options);
 	const threshold = LEVEL_RANK[options.errorThreshold ?? 'error'];
-	const write =
-		options.write ??
-		((chunk, stream) => {
-			if (stream === 'stderr') process.stderr.write(chunk);
-			else process.stdout.write(chunk);
-		});
+	const write = options.write ?? writeConsole;
 	return {
 		name: 'console-pretty',
-		write: (event) => {
+		write: async (event) => {
 			const stream = LEVEL_RANK[event.level] >= threshold ? 'stderr' : 'stdout';
 			const parts: string[] = [
 				formatTime(event.at),
@@ -355,7 +481,7 @@ export const consolePrettySink = (
 			if (event.fields !== undefined && Object.keys(event.fields).length > 0) {
 				parts.push(JSON.stringify(event.fields));
 			}
-			write(`${parts.join(' ')}\n`, stream);
+			await write(`${parts.join(' ')}\n`, stream);
 		}
 	};
 };
@@ -372,6 +498,7 @@ export type MemorySink = LogSink & {
 };
 
 export const memorySink = (options: MemorySinkOptions = {}): MemorySink => {
+	validate('memorySink', options);
 	const max = options.max ?? 1000;
 	const events: LogEvent[] = [];
 	return {
@@ -399,37 +526,34 @@ export type RotatingFileSinkOptions = {
 	keep?: number;
 };
 
-export const rotatingFileSink = (
-	options: RotatingFileSinkOptions
-): LogSink => {
+export const rotatingFileSink = (options: RotatingFileSinkOptions): LogSink => {
+	validate('rotatingFileSink', options);
+	const path = options.path;
 	const maxBytes = options.maxBytes ?? 10 * 1024 * 1024;
 	const keep = options.keep ?? 5;
 	let writeLock: Promise<void> = Promise.resolve();
 	let dirEnsured = false;
 
-	const rotateIfNeeded = async (): Promise<void> => {
-		let size = 0;
+	const missing = (error: unknown) =>
+		(error as NodeJS.ErrnoException)?.code === 'ENOENT';
+	const rotateIfNeeded = async () => {
+		let size: number;
 		try {
-			size = (await stat(options.path)).size;
-		} catch {
-			return; // file doesn't exist yet — nothing to rotate
+			size = (await stat(path)).size;
+		} catch (error) {
+			if (missing(error)) return;
+			throw error;
 		}
 		if (size < maxBytes) return;
-		// Shift .keep-1 → .keep, ..., .1 → .2, current → .1
-		for (let i = keep - 1; i >= 1; i -= 1) {
+		for (let i = keep - 1; i >= 1; i--) {
 			try {
-				await rename(`${options.path}.${i}`, `${options.path}.${i + 1}`);
-			} catch {
-				/* missing intermediate is fine */
+				await rename(path + '.' + i, path + '.' + (i + 1));
+			} catch (error) {
+				if (!missing(error)) throw error;
 			}
 		}
-		try {
-			await rename(options.path, `${options.path}.1`);
-		} catch {
-			/* concurrent rotation — ignore */
-		}
+		await rename(path, path + '.1');
 	};
-
 	return {
 		close: async () => {
 			await writeLock;
@@ -441,11 +565,11 @@ export const rotatingFileSink = (
 		write: async (event) => {
 			const next = writeLock.then(async () => {
 				if (!dirEnsured) {
-					await mkdir(dirname(options.path), { recursive: true });
+					await mkdir(dirname(path), { recursive: true });
 					dirEnsured = true;
 				}
 				await rotateIfNeeded();
-				await appendFile(options.path, `${JSON.stringify(event)}\n`);
+				await appendFile(path, `${JSON.stringify(event)}\n`);
 			});
 			writeLock = next.catch(() => {});
 			return next;

@@ -152,7 +152,7 @@ describe('logger.metrics', () => {
 		expect(m.writeErrors).toBe(1);
 		expect(m.sinkErrors.broken).toBe(1);
 		expect(captured).toHaveLength(1);
-		expect((captured[0]?.error as Error).message).toBe('disk full');
+		expect((captured[0]?.error as Error).message).toBe('[logs] writeErrors');
 	});
 
 	test('one sink failure does not block the other sinks', async () => {

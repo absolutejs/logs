@@ -7,6 +7,7 @@ import { Type } from 'typebox';
 import type {
 	ConsoleJsonSinkOptions,
 	ConsolePrettySinkOptions,
+	MemorySinkOptions,
 	Logger,
 	LoggerOptions,
 	RotatingFileSinkOptions
@@ -35,6 +36,15 @@ const levelSchema = (options: {
  * instance-valued → the `sink` slot; `redact` / `readTraceId` / `clock` /
  * `onError` are function-valued → wiring concerns, never settings. */
 const settings = Type.Object({
+	maxPending: Type.Optional(
+		Type.Integer({ default: 1024, minimum: 1, title: 'Maximum pending events' })
+	),
+	drainMode: Type.Optional(
+		Type.Union([Type.Literal('strict'), Type.Literal('best-effort')], {
+			default: 'strict',
+			title: 'Drain failure handling'
+		})
+	),
 	fields: Type.Optional(
 		Type.Record(Type.String(), Type.Unknown(), {
 			description:
@@ -81,9 +91,7 @@ export const manifest = defineManifest<LoggerOptions, Logger>()({
 			title: 'Server output, one JSON line per event (production)',
 			wiring: {
 				code: 'consoleJsonSink(${settings})',
-				imports: [
-					{ from: '@absolutejs/logs', names: ['consoleJsonSink'] }
-				]
+				imports: [{ from: '@absolutejs/logs', names: ['consoleJsonSink'] }]
 			}
 		}),
 		defineImplementation<ConsolePrettySinkOptions>()({
@@ -103,9 +111,26 @@ export const manifest = defineManifest<LoggerOptions, Logger>()({
 			title: 'Server output, human-readable lines (development)',
 			wiring: {
 				code: 'consolePrettySink(${settings})',
-				imports: [
-					{ from: '@absolutejs/logs', names: ['consolePrettySink'] }
-				]
+				imports: [{ from: '@absolutejs/logs', names: ['consolePrettySink'] }]
+			}
+		}),
+		defineImplementation<MemorySinkOptions>()({
+			contract: 'logs/sink',
+			factory: 'memorySink',
+			from: '@absolutejs/logs',
+			settings: Type.Object({
+				max: Type.Optional(
+					Type.Integer({
+						default: 1000,
+						minimum: 1,
+						title: 'Events retained in memory'
+					})
+				)
+			}),
+			title: 'In-process event history',
+			wiring: {
+				code: 'memorySink(${settings})',
+				imports: [{ from: '@absolutejs/logs', names: ['memorySink'] }]
 			}
 		}),
 		defineImplementation<RotatingFileSinkOptions>()({
@@ -116,6 +141,7 @@ export const manifest = defineManifest<LoggerOptions, Logger>()({
 				keep: Type.Optional(
 					Type.Integer({
 						default: 5,
+						maximum: 1000,
 						description:
 							'How many rotated log files are kept before the oldest is deleted.',
 						minimum: 1,
@@ -127,11 +153,12 @@ export const manifest = defineManifest<LoggerOptions, Logger>()({
 						default: 10485760,
 						description:
 							'The file rotates once it grows past this many bytes. Default 10 MB.',
-						minimum: 1024,
+						minimum: 1,
 						title: 'Rotate after'
 					})
 				),
 				path: Type.String({
+					minLength: 1,
 					default: './var/logs/app.log',
 					description:
 						'File the log lines are appended to. The folder is created if missing.',
@@ -141,9 +168,7 @@ export const manifest = defineManifest<LoggerOptions, Logger>()({
 			title: 'A file on this machine, with size-based rotation',
 			wiring: {
 				code: 'rotatingFileSink(${settings})',
-				imports: [
-					{ from: '@absolutejs/logs', names: ['rotatingFileSink'] }
-				]
+				imports: [{ from: '@absolutejs/logs', names: ['rotatingFileSink'] }]
 			}
 		})
 	],
@@ -156,6 +181,7 @@ export const manifest = defineManifest<LoggerOptions, Logger>()({
 			known: [
 				'@absolutejs/logs#console-json',
 				'@absolutejs/logs#console-pretty',
+				'@absolutejs/logs#memory',
 				'@absolutejs/logs#rotating-file'
 			],
 			required: true

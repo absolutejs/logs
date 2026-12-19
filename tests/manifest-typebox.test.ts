@@ -9,7 +9,7 @@ describe("manifest schemas are typebox 1.x", () => {
   });
 
   test("settings defaults are applied by Value.Default", () => {
-    expect(Value.Default(manifest.settings, {})).toEqual({ level: "info" });
+    expect(Value.Default(manifest.settings, {})).toEqual({ level: "info",drainMode:"strict",maxPending:1024 });
   });
 
   test("every tool input is a typebox 1.x object or union", () => {
@@ -47,6 +47,9 @@ describe("manifest schemas are typebox 1.x", () => {
         defaults: { errorThreshold: "error" },
         factory: "consolePrettySink",
         typebox: true,
+      },
+      {
+        defaults:{max:1000},factory:"memorySink",typebox:true,
       },
       {
         defaults: {

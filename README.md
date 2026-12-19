@@ -17,7 +17,7 @@ bun add @absolutejs/logs
 
 ```ts
 import { createLogger, consoleJsonSink, rotatingFileSink } from '@absolutejs/logs';
-import { readActiveTraceId } from '@absolutejs/telemetry';
+
 
 const log = createLogger({
   level: 'info',
@@ -26,16 +26,15 @@ const log = createLogger({
     consoleJsonSink(),
     rotatingFileSink({ path: '/var/log/api/app.log', maxBytes: 10_000_000, keep: 5 }),
   ],
-  redact: (text) => broker.redact(text),     // @absolutejs/secrets
-  readTraceId: readActiveTraceId,            // @absolutejs/telemetry
+  maxPending: 1024,
 });
 
 log.info('User signed in', { userId: 'u_42', tenant: 'acme' });
-// → {"at":1700000000000,"level":"info","message":"User signed in","tenant":"acme","traceId":"abc123","fields":{"service":"api","region":"us-east-2","userId":"u_42"}}
+// → {"at":1700000000000,"level":"info","message":"User signed in","tenant":"acme","fields":{"service":"api","region":"us-east-2","userId":"u_42"}}
 
-const requestLog = log.child({ requestId: req.id });
+const requestLog = log.child({ requestId: 'req_1' });
 requestLog.warn('rate limit exceeded', { remaining: 0 });
-// Same as parent, plus requestId in fields.
+await log.close()
 ```
 
 ## Levels
@@ -55,44 +54,33 @@ incident triage).
 
 Custom sinks just implement `LogSink`: `{ name?, write, flush?, close? }`.
 
-## Composition
+## Migration from 0.2
 
-- **`@absolutejs/secrets` redaction.** Pass `redact: broker.redact` and
-  every serialized event flows through the redactor before hitting a
-  sink. Secrets never reach disk.
-- **`@absolutejs/telemetry` trace correlation.** Pass `readTraceId:
-  readActiveTraceId` and every event carries the active OTel trace id.
-  Failure (no provider wired) silently leaves `traceId` off — never
-  breaks the log line.
-- **`@absolutejs/metrics` exposure.** `logger.metrics()` returns a
-  `LoggerMetrics` shape. A `@absolutejs/metrics/logs` collector
-  subpath is planned for the next release.
-
-## Metrics
+1. Supply a nonempty sink array. Use a supported level and error threshold. Set positive safe integers for memory history (default 1,000), file rotation bytes (default 10 MiB), retained files (1–1,000, default 5) and pending events (default 1,024). Use one rotating writer per path. Rotation happens before the next append after the threshold is reached.
+2. Size `maxPending` for the logger and all children together. It counts events from preparation through the final sink write. A synchronous write releases its slot immediately. When full, the newest event is dropped. Monitor cumulative `dropped` and current `pending`. The limit counts events, so independently bound payload sizes. Use `onDrop({ reason, pending, dropped })` for an out-of-band alert. Async notifications of the same kind are coalesced while the hook is busy. Counters include every failure.
+3. Await each flush and the final close. Strict drains reject with `LogDrainError` after all sinks have been attempted. Each drain reports the interval since the previous drain began. Later writes wait for the flush boundary. Close stops intake immediately, shares its promise with repeated closes and ignores subsequent log calls. Set `drainMode: 'best-effort'` to resolve after failures while still recording metrics. Bound asynchronous dependencies in the host. A promise that never settles keeps the drain open.
+4. Error hooks now receive a generic error, sink name (or logger) and synthetic event. Keep sink names free of secrets. Hooks run outside the drain and their failures are isolated. Avoid reporting failures through the same logger. For detailed underlying errors, instrument the sink privately.
 
 ```ts
-logger.metrics();
-// {
-//   logged: { trace: 0, debug: 0, info: 100, warn: 5, error: 2, fatal: 0 },
-//   writes: 214,          // 107 events × 2 sinks
-//   writeErrors: 0,
-//   sinkErrors: {}
-// }
+import { LogDrainError } from '@absolutejs/logs';
+
+try {
+  await log.flush()
+} catch (error) {
+  if (!(error instanceof LogDrainError)) throw error
+  console.warn('Log delivery incomplete', error.failures)
+}
 ```
 
-## Operator notes
+The summary counts preparationErrors, writeErrors, dropped, flushErrors and closeErrors. Metrics also include calls passing the level filter in logged, successful writes per destination in writes and sink failures by name in sinkErrors. Give custom sinks distinct names for separate counters. Partial delivery is possible. Avoid blindly replaying a failed interval.
 
-- **Fire-and-forget writes.** `log.info(...)` is synchronous and
-  returns immediately; sink writes run in the background. Use
-  `await log.flush()` before shutdown.
-- **Per-sink failures don't block others.** One sink throwing
-  bumps `sinkErrors[name]` and calls `onError`; the rest still
-  receive the event. Same shape as `@absolutejs/audit`.
-- **Closed loggers drop calls silently.** Once `await log.close()`
-  has run, further `log.info(...)` calls are no-ops — no throw,
-  no buffer.
+## Composition and diagnostics
+
+- Pass `redact: text => broker.redact(text)` to process serialized JSON. Only values matched by your broker are covered. Exclude secrets at the source, including encoded or escaped values. A thrown redactor, invalid output or a nonserializable event such as a circular reference fails closed. Preserve event shape, time and severity. Each sink receives an independent JSON snapshot.
+- Pass `readTraceId: readActiveTraceId` from Telemetry to correlate spans. A failed lookup omits the trace ID. Asynchronous processing can finish out of order. A completed write means the sink callback settled. Filesystem durability and downstream ingestion are sink-specific.
+- Run `absolute doctor --logs` or `absolute-doctor --logs` to check literal settings, sink construction and callback wiring. Dynamic inputs require runtime checks. Test file permissions, rollover and redaction with representative data before production.
 
 ## License
 
-BSL-1.1 with named carveout against hosted log-management platforms.
+BUSL-1.1 with named carveout against hosted log-management platforms.
 Change date: 2030-05-31 (Apache 2.0).
