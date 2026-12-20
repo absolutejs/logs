@@ -5,6 +5,26 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "Health checks for a status page, from `@absolutejs/logs/health`: writing, lost lines, backlog, preparing, rotation, flushing, callbacks, and a sudden rise in errors. Needs `@absolutejs/health` 0.6 or 0.7, an optional peer.",
+					"symbols": [
+						"createLogsHealthChecks"
+					]
+				},
+				{
+					"kind": "fixed",
+					"summary": "A log file that can't be rotated no longer loses every line after it: lines are still written to it, and each write is reported as failed until rotation works again. A log folder removed while the app runs is made again.",
+					"symbols": [
+						"rotatingFileSink"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.4.0"
+		},
+		{
+			"changes": [
+				{
 					"kind": "breaking",
 					"migration": {
 						"instruction": "Configure valid sinks and maxPending. Await flush or close and handle LogDrainError or opt into drainMode best-effort. Inspect dropped and preparationErrors. Error hooks now receive sanitized summaries. See the README.",
