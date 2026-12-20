@@ -28,6 +28,14 @@ import { dirname } from 'node:path';
 // Types
 // =============================================================================
 
+import {
+	recordErrorLine,
+	recordLines,
+	recordLogsFailure,
+	recordLogsSuccess,
+	startLogsWait,
+	watchLogger
+} from './healthLog';
 import { LOG_LEVELS, validLevel, record, validate } from './rules';
 export { LOG_LEVELS };
 export type LogLevel = (typeof LOG_LEVELS)[number];
@@ -195,13 +203,16 @@ export const createLogger = (options: LoggerOptions): Logger => {
 		writes: 0,
 		sinkErrors: Object.create(null)
 	};
+	watchLogger(counters, maxPending);
 	let current = batch();
 	let closing: Promise<void> | undefined;
 	let barrier: Promise<void> | undefined;
 	const busy = new Set<string>();
-	function notify(kind: string, fn: () => unknown) {
+	function notify(kind: string, hook: string, fn: () => unknown) {
 		if (busy.has(kind)) return;
 		busy.add(kind);
+		const failed = (error: unknown) =>
+			recordLogsFailure('callbacks', hook, error);
 		try {
 			const result = fn();
 			if (
@@ -211,11 +222,22 @@ export const createLogger = (options: LoggerOptions): Logger => {
 				const release = () => {
 					busy.delete(kind);
 				};
-				void Promise.resolve(result).then(release, release);
+				void Promise.resolve(result).then(
+					() => {
+						release();
+						recordLogsSuccess('callbacks', hook);
+					},
+					(error) => {
+						release();
+						failed(error);
+					}
+				);
 				return;
 			}
-		} catch {
+			recordLogsSuccess('callbacks', hook);
+		} catch (error) {
 			/* Observer errors cannot trigger another notification. */
+			failed(error);
 		}
 		busy.delete(kind);
 	}
@@ -230,7 +252,7 @@ export const createLogger = (options: LoggerOptions): Logger => {
 			counters.sinkErrors[name] = (counters.sinkErrors[name] ?? 0) + 1;
 		if (kind === 'dropped') {
 			if (onDrop)
-				notify(kind, () =>
+				notify(kind, 'onDrop', () =>
 					onDrop({
 						reason: 'overflow',
 						pending: counters.pending,
@@ -240,7 +262,7 @@ export const createLogger = (options: LoggerOptions): Logger => {
 			return;
 		}
 		const message = '[logs] ' + kind;
-		notify(kind, () =>
+		notify(kind, 'onError', () =>
 			onError
 				? onError(new Error(message), name ?? 'logger', {
 						at: Date.now(),
@@ -256,11 +278,17 @@ export const createLogger = (options: LoggerOptions): Logger => {
 		message: string,
 		fields?: Record<string, unknown>
 	) => {
-		if (closing || LEVEL_RANK[level] < LEVEL_RANK[currentLevel]) return;
+		if (LEVEL_RANK[level] < LEVEL_RANK[currentLevel]) return;
+		if (LEVEL_RANK[level] >= LEVEL_RANK.error) recordErrorLine();
+		if (closing) {
+			recordLines(0, 1);
+			return;
+		}
 		counters.logged[level]++;
 		const { tasks, failures } = current;
 		if (counters.pending >= maxPending) {
 			failure(failures, 'dropped');
+			recordLines(0, 1);
 			return;
 		}
 		counters.pending++;
@@ -272,6 +300,8 @@ export const createLogger = (options: LoggerOptions): Logger => {
 		});
 		tasks.add(token);
 		async function deliver() {
+			let step = 'event';
+			let landed = false;
 			try {
 				const merged = { ...base, ...fields };
 				const event: LogEvent = { at: clock(), level, message };
@@ -291,9 +321,15 @@ export const createLogger = (options: LoggerOptions): Logger => {
 								: await result;
 						if (typeof id === 'string')
 							raw = JSON.stringify({ ...JSON.parse(raw), traceId: id });
-					} catch {
+						recordLogsSuccess('callbacks', 'readTraceId');
+					} catch (error) {
 						/* Trace correlation is optional. */
+						recordLogsFailure('callbacks', 'readTraceId', error);
 					}
+				}
+				if (redact) {
+					recordLogsSuccess('prepare', 'event');
+					step = 'redact';
 				}
 				const transformed = redact ? redact(raw) : raw;
 				const output =
@@ -312,29 +348,42 @@ export const createLogger = (options: LoggerOptions): Logger => {
 					)
 				)
 					throw TypeError();
+				recordLogsSuccess('prepare', step);
 				if (gate) await gate;
 				const writes: Promise<void>[] = [];
 				for (const [index, sink] of sinks.entries()) {
-					const failed = () => failure(failures, 'writeErrors', sink.name);
+					const failed = (error: unknown) => {
+						// The line itself was written; the rotation is counted apart.
+						if (error instanceof RotationError) landed = true;
+						else recordLogsFailure('writing', sink.name, error);
+						failure(failures, 'writeErrors', sink.name);
+					};
+					const written = () => {
+						landed = true;
+						recordLogsSuccess('writing', sink.name);
+						counters.writes++;
+					};
 					try {
 						const outcome = sink.write(
 							index === 0 ? (safe as LogEvent) : JSON.parse(output)
 						);
-						if (outcome === undefined) counters.writes++;
-						else
+						if (outcome === undefined) written();
+						else {
+							const over = startLogsWait('writing');
 							writes.push(
-								Promise.resolve(outcome).then(() => {
-									counters.writes++;
-								}, failed)
+								Promise.resolve(outcome).then(written, failed).finally(over)
 							);
-					} catch {
-						failed();
+						}
+					} catch (error) {
+						failed(error);
 					}
 				}
 				if (writes.length) await Promise.all(writes);
-			} catch {
+			} catch (error) {
+				recordLogsFailure('prepare', step, error);
 				failure(failures, 'preparationErrors');
 			} finally {
+				recordLines(landed ? 1 : 0, landed ? 0 : 1);
 				counters.pending--;
 				tasks.delete(token);
 				done();
@@ -356,14 +405,20 @@ export const createLogger = (options: LoggerOptions): Logger => {
 			)[]) {
 				await Promise.all(
 					sinks.map(async (s) => {
+						if (!s[phase]) return;
+						const over = startLogsWait('drain');
 						try {
-							await s[phase]?.();
-						} catch {
+							await s[phase]();
+							recordLogsSuccess('drain', s.name);
+						} catch (error) {
+							recordLogsFailure('drain', s.name, error);
 							failure(
 								failures,
 								phase === 'flush' ? 'flushErrors' : 'closeErrors',
 								s.name
 							);
+						} finally {
+							over();
 						}
 					})
 				);
@@ -526,6 +581,14 @@ export type RotatingFileSinkOptions = {
 	keep?: number;
 };
 
+/** The line was written, but to a file that should have been replaced. */
+class RotationError extends Error {
+	constructor(cause: unknown) {
+		super('The log file could not be rotated', { cause });
+		this.name = 'RotationError';
+	}
+}
+
 export const rotatingFileSink = (options: RotatingFileSinkOptions): LogSink => {
 	validate('rotatingFileSink', options);
 	const path = options.path;
@@ -541,10 +604,10 @@ export const rotatingFileSink = (options: RotatingFileSinkOptions): LogSink => {
 		try {
 			size = (await stat(path)).size;
 		} catch (error) {
-			if (missing(error)) return;
+			if (missing(error)) return false;
 			throw error;
 		}
-		if (size < maxBytes) return;
+		if (size < maxBytes) return false;
 		for (let i = keep - 1; i >= 1; i--) {
 			try {
 				await rename(path + '.' + i, path + '.' + (i + 1));
@@ -553,6 +616,18 @@ export const rotatingFileSink = (options: RotatingFileSinkOptions): LogSink => {
 			}
 		}
 		await rename(path, path + '.1');
+
+		return true;
+	};
+	/* The directory can be removed while the app runs. */
+	const append = async (line: string) => {
+		try {
+			await appendFile(path, line);
+		} catch (error) {
+			if (!missing(error)) throw error;
+			await mkdir(dirname(path), { recursive: true });
+			await appendFile(path, line);
+		}
 	};
 	return {
 		close: async () => {
@@ -568,8 +643,16 @@ export const rotatingFileSink = (options: RotatingFileSinkOptions): LogSink => {
 					await mkdir(dirname(path), { recursive: true });
 					dirEnsured = true;
 				}
-				await rotateIfNeeded();
-				await appendFile(path, `${JSON.stringify(event)}\n`);
+				let stuck: unknown;
+				try {
+					if (await rotateIfNeeded()) recordLogsSuccess('rotation', 'file');
+				} catch (error) {
+					recordLogsFailure('rotation', 'file', error);
+					stuck = error;
+				}
+				// A file that grows too large beats losing every line after it.
+				await append(`${JSON.stringify(event)}\n`);
+				if (stuck !== undefined) throw new RotationError(stuck);
 			});
 			writeLock = next.catch(() => {});
 			return next;

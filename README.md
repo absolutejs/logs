@@ -80,6 +80,41 @@ The summary counts preparationErrors, writeErrors, dropped, flushErrors and clos
 - Pass `readTraceId: readActiveTraceId` from Telemetry to correlate spans. A failed lookup omits the trace ID. Asynchronous processing can finish out of order. A completed write means the sink callback settled. Filesystem durability and downstream ingestion are sink-specific.
 - Run `absolute doctor --logs` or `absolute-doctor --logs` to check literal settings, sink construction and callback wiring. Dynamic inputs require runtime checks. Test file permissions, rollover and redaction with representative data before production.
 
+## Health checks
+
+`@absolutejs/logs/health` gives a status page its checks, for
+[`@absolutejs/health`](https://github.com/absolutejs/health):
+
+```ts
+import { createHealthChecker } from '@absolutejs/health';
+import { createLogsHealthChecks } from '@absolutejs/logs/health';
+
+const checker = createHealthChecker({ checks: createLogsHealthChecks() });
+```
+
+| Check | Warns | Fails |
+| --- | --- | --- |
+| `logs_writing` | 1% of a sink's writes failed, or one hasn't finished for a minute (each sink is judged by itself) | 3 in a row or half of them; at once for a full disk, a forbidden file or a refused key |
+| `logs_lost` | any line reached no sink at all, in the last hour: dropped, not prepared, or logged after `close` | half of at least 20 |
+| `logs_backlog` | a logger's queue is half of `maxPending` | 90% |
+| `logs_preparing` | 1% of lines couldn't be redacted or turned into JSON | 3 in a row or half of them |
+| `logs_rotation` | a log file couldn't be rotated | 3 in a row or half of them; at once for a forbidden folder |
+| `logs_flushing` | a sink's `flush` or `close` failed, or hasn't finished for a minute | 3 in a row or half of them |
+| `logs_callbacks` | `readTraceId`, `onDrop` or `onError` threw or rejected (each is judged by itself) | 3 in a row or half of them |
+| `logs_error_rate` | at least 20 `error` or `fatal` lines in 5 minutes, and 10 times the usual number | never |
+
+All of them are for the team; `describe` can make one public. Everything records
+as it runs, quiet is never broken, and messages never hold sink names or
+anything from a line. `logs_error_rate` needs 10 minutes to learn what is usual.
+
+Options: `windowMs` (5 min), `failAfter` (3), `warnShare` (0.01),
+`warnRateTimes` (10), `stuckAfterMs` (1 min), `graceMs` (2 min after start,
+while a failing check passes with `observed.wouldBe`), `exclude`, `describe` and
+`group`. The log is per process: each instance reports what it saw itself.
+
+When a file can't be rotated, lines are still written to it and each write is
+reported as failed until rotation works again.
+
 ## License
 
 BUSL-1.1 with named carveout against hosted log-management platforms.

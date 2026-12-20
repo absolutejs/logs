@@ -228,7 +228,8 @@ test('rotation failure is visible and a later write recovers', async () => {
 		await expect(log.flush()).rejects.toMatchObject({
 			failures: { writeErrors: 1 }
 		});
-		expect(await readFile(path, 'utf8')).toBe('old');
+		// The line is kept, in the file that should have been replaced.
+		expect(await readFile(path, 'utf8')).toMatch(/^old.*first/);
 		await rm(path + '.1', { recursive: true });
 		log.info('next');
 		await log.close();
